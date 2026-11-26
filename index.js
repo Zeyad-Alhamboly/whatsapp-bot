@@ -3,6 +3,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   getContentType,
+  extractMessageContent,
   fetchLatestBaileysVersion,
   Browsers
 } from '@whiskeysockets/baileys';
@@ -16,6 +17,7 @@ import { extractReceiptData } from './lib/receiptExtractor.js';
 import { extractOrderData } from './lib/orderExtractor.js';
 import { extractUsdtData, parseRateFromCaption } from './lib/usdtExtractor.js';
 import { extractIncomeTextData } from './lib/incomeExtractor.js';
+import { isTransferCodeCommand, extractTransferCodeData } from './lib/transferCodeExtractor.js';
 import { config } from './lib/configService.js';
 import * as db from './lib/supabaseService.js';
 
@@ -87,6 +89,40 @@ function getImageMessage(message) {
     }
   }
   return null;
+}
+
+// Helper to extract plain text from a message (unwrapping ephemeral/viewOnce wrappers)
+function getMessageText(message) {
+  if (!message) return '';
+  const unwrapped = extractMessageContent(message) || message;
+  return unwrapped?.conversation || unwrapped?.extendedTextMessage?.text || '';
+}
+
+// Helper to extract text/caption from a quoted (replied-to) message
+function getQuotedMessageText(message) {
+  if (!message) return { hasQuoted: false, quotedText: '' };
+  const unwrapped = extractMessageContent(message) || message;
+  const contextInfo =
+    unwrapped?.extendedTextMessage?.contextInfo ||
+    unwrapped?.imageMessage?.contextInfo ||
+    unwrapped?.videoMessage?.contextInfo ||
+    unwrapped?.documentMessage?.contextInfo ||
+    null;
+
+  if (!contextInfo?.quotedMessage) {
+    return { hasQuoted: false, quotedText: '' };
+  }
+
+  const quoted = extractMessageContent(contextInfo.quotedMessage) || contextInfo.quotedMessage;
+  const quotedText =
+    quoted?.conversation ||
+    quoted?.extendedTextMessage?.text ||
+    quoted?.imageMessage?.caption ||
+    quoted?.videoMessage?.caption ||
+    quoted?.documentMessage?.caption ||
+    '';
+
+  return { hasQuoted: true, quotedText };
 }
 
 // Connection function
@@ -213,9 +249,11 @@ async function connectToWhatsApp() {
         }
 
         // Skip our own TEXT messages to avoid loops (bot auto-replies are always text).
-        // Images with fromMe=true are the user's own uploads and must be processed.
+        // Images with fromMe=true and the "كود تحويل" command from the owner must still be processed.
+        const incomingText = getMessageText(msg.message);
+        const isTransferCmd = isTransferCodeCommand(incomingText);
         const isImageMessage = !!(msg.message?.imageMessage || msg.message?.ephemeralMessage?.message?.imageMessage || msg.message?.viewOnceMessage?.message?.imageMessage || msg.message?.viewOnceMessageV2?.message?.imageMessage);
-        if (msg.key.fromMe && !isImageMessage) {
+        if (msg.key.fromMe && !isImageMessage && !isTransferCmd) {
           continue;
         }
 
@@ -233,6 +271,34 @@ async function connectToWhatsApp() {
           continue;
         }
 
+        // ── Transfer Code Command ("كود تحويل") ─────────────────
+        if (isTransferCmd) {
+          const { hasQuoted, quotedText } = getQuotedMessageText(msg.message);
+          if (!hasQuoted) {
+            logger.info(`[TRANSFER CODE] Command received without a quoted message in (${from}).`);
+            await sock.sendMessage(
+              from,
+              { text: '⚠️ يرجى الرد على الرسالة التي تحتوي على رقم الهاتف والمبلغ بكلمة "كود تحويل".' },
+              { quoted: msg }
+            );
+            continue;
+          }
+
+          const transferData = extractTransferCodeData(quotedText);
+          if (transferData.valid) {
+            logger.success(`[TRANSFER CODE] Generated ${transferData.transferCode} (Phone=${transferData.phoneNumber}, Amount=${transferData.amount})`);
+            await sock.sendMessage(from, { text: transferData.transferCode }, { quoted: msg });
+          } else {
+            logger.warn(`[TRANSFER CODE] Could not extract phone/amount from quoted text: "${quotedText}"`);
+            await sock.sendMessage(
+              from,
+              { text: '⚠️ تعذر استخراج رقم الهاتف أو المبلغ من الرسالة المردود عليها.' },
+              { quoted: msg }
+            );
+          }
+          continue;
+        }
+
         // Validate API key for standard non-income image/text processing
         if (!apiKey && !isIncomeGroup) {
           logger.error('[SKIP] gemini_api_key is not configured in DB or .env. Cannot process messages.');
@@ -243,9 +309,7 @@ async function connectToWhatsApp() {
         const imageMsg = getImageMessage(msg.message);
         if (!imageMsg) {
           // Text message
-          const text = msg.message?.conversation ||
-                       msg.message?.extendedTextMessage?.text ||
-                       '';
+          const text = incomingText;
 
           // ── Handle Income Group Text Messages ────────────────────
           if (isIncomeGroup) {
