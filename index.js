@@ -4,6 +4,7 @@ import makeWASocket, {
   downloadMediaMessage,
   getContentType,
   extractMessageContent,
+  jidNormalizedUser,
   fetchLatestBaileysVersion,
   Browsers
 } from '@whiskeysockets/baileys';
@@ -17,7 +18,7 @@ import { extractReceiptData } from './lib/receiptExtractor.js';
 import { extractOrderData } from './lib/orderExtractor.js';
 import { extractUsdtData, parseRateFromCaption } from './lib/usdtExtractor.js';
 import { extractIncomeTextData } from './lib/incomeExtractor.js';
-import { isTransferCodeCommand, extractTransferCodeData } from './lib/transferCodeExtractor.js';
+import { parseTransferCodeCommand, resolveTransferCodeFromContext } from './lib/transferCodeExtractor.js';
 import { config } from './lib/configService.js';
 import * as db from './lib/supabaseService.js';
 
@@ -91,6 +92,40 @@ function getImageMessage(message) {
   return null;
 }
 
+const recentGroupMessages = new Map();
+const MAX_RECENT_MESSAGES_PER_GROUP = 100;
+
+function toUnixSeconds(ts) {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (ts && typeof ts.toNumber === 'function') return ts.toNumber();
+  const numeric = Number(ts);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  return Math.floor(Date.now() / 1000);
+}
+
+function recordGroupTextMessage(groupJid, entry) {
+  const trimmed = (entry?.text || '').trim();
+  if (!trimmed) return;
+  if (parseTransferCodeCommand(trimmed).isCommand) return;
+  if (/^\*9\*7\*\d+\*\d+(?:\.\d+)?#$/.test(trimmed)) return;
+  if (/^[⚠️✅❌🚨]/.test(trimmed)) return;
+
+  let list = recentGroupMessages.get(groupJid);
+  if (!list) {
+    list = [];
+    recentGroupMessages.set(groupJid, list);
+  }
+
+  if (entry.id && list.some((item) => item.id === entry.id)) {
+    return;
+  }
+
+  list.push({ ...entry, text: trimmed });
+  if (list.length > MAX_RECENT_MESSAGES_PER_GROUP) {
+    list.splice(0, list.length - MAX_RECENT_MESSAGES_PER_GROUP);
+  }
+}
+
 // Helper to extract plain text from a message (unwrapping ephemeral/viewOnce wrappers)
 function getMessageText(message) {
   if (!message) return '';
@@ -98,9 +133,11 @@ function getMessageText(message) {
   return unwrapped?.conversation || unwrapped?.extendedTextMessage?.text || '';
 }
 
-// Helper to extract text/caption from a quoted (replied-to) message
-function getQuotedMessageText(message) {
-  if (!message) return { hasQuoted: false, quotedText: '' };
+// Helper to extract text/caption and metadata from a quoted (replied-to) message
+function getQuotedMessageInfo(message) {
+  if (!message) {
+    return { hasQuoted: false, quotedText: '', quotedId: null, quotedSender: null };
+  }
   const unwrapped = extractMessageContent(message) || message;
   const contextInfo =
     unwrapped?.extendedTextMessage?.contextInfo ||
@@ -110,7 +147,7 @@ function getQuotedMessageText(message) {
     null;
 
   if (!contextInfo?.quotedMessage) {
-    return { hasQuoted: false, quotedText: '' };
+    return { hasQuoted: false, quotedText: '', quotedId: null, quotedSender: null };
   }
 
   const quoted = extractMessageContent(contextInfo.quotedMessage) || contextInfo.quotedMessage;
@@ -122,7 +159,12 @@ function getQuotedMessageText(message) {
     quoted?.documentMessage?.caption ||
     '';
 
-  return { hasQuoted: true, quotedText };
+  return {
+    hasQuoted: true,
+    quotedText,
+    quotedId: contextInfo.stanzaId || null,
+    quotedSender: contextInfo.participant ? jidNormalizedUser(contextInfo.participant) : null,
+  };
 }
 
 // Connection function
@@ -248,10 +290,24 @@ async function connectToWhatsApp() {
           await db.upsertDiscoveredGroup(from, groupName);
         }
 
+        // Record recent group text messages before fromMe skip so split messages from any sender are captured.
+        const incomingText = getMessageText(msg.message);
+        const transferCmd = parseTransferCodeCommand(incomingText);
+        const isTransferCmd = transferCmd.isCommand;
+        const normalizedSender = jidNormalizedUser(senderJid);
+
+        if (isGroup && incomingText && !isTransferCmd) {
+          recordGroupTextMessage(from, {
+            id: msg.key.id || null,
+            sender: normalizedSender,
+            fromMe: !!msg.key.fromMe,
+            text: incomingText,
+            timestamp: toUnixSeconds(msg.messageTimestamp),
+          });
+        }
+
         // Skip our own TEXT messages to avoid loops (bot auto-replies are always text).
         // Images with fromMe=true and the "كود تحويل" command from the owner must still be processed.
-        const incomingText = getMessageText(msg.message);
-        const isTransferCmd = isTransferCodeCommand(incomingText);
         const isImageMessage = !!(msg.message?.imageMessage || msg.message?.ephemeralMessage?.message?.imageMessage || msg.message?.viewOnceMessage?.message?.imageMessage || msg.message?.viewOnceMessageV2?.message?.imageMessage);
         if (msg.key.fromMe && !isImageMessage && !isTransferCmd) {
           continue;
@@ -273,7 +329,7 @@ async function connectToWhatsApp() {
 
         // ── Transfer Code Command ("كود تحويل") ─────────────────
         if (isTransferCmd) {
-          const { hasQuoted, quotedText } = getQuotedMessageText(msg.message);
+          const { hasQuoted, quotedText, quotedId, quotedSender } = getQuotedMessageInfo(msg.message);
           if (!hasQuoted) {
             logger.info(`[TRANSFER CODE] Command received without a quoted message in (${from}).`);
             await sock.sendMessage(
@@ -284,7 +340,13 @@ async function connectToWhatsApp() {
             continue;
           }
 
-          const transferData = extractTransferCodeData(quotedText);
+          const transferData = resolveTransferCodeFromContext({
+            quotedText,
+            quotedId,
+            quotedSender,
+            inlineAmount: transferCmd.inlineAmount,
+            recentMessages: recentGroupMessages.get(from) || [],
+          });
           if (transferData.valid) {
             logger.success(`[TRANSFER CODE] Generated ${transferData.transferCode} (Phone=${transferData.phoneNumber}, Amount=${transferData.amount})`);
             await sock.sendMessage(from, { text: transferData.transferCode }, { quoted: msg });
